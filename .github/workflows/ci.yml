@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-test:
+    name: Validate plugin & run offline smoke tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Byte-compile Python sources
+        run: |
+          python -m py_compile skills/kimi-work-usage/scripts/usage_stats.py tests/smoke_test.py
+
+      - name: Validate manifest and run offline smoke tests
+        run: python tests/smoke_test.py

@@ -1,5 +1,7 @@
 # Kimi Work 用量统计（kimi-work-usage）
 
+[![CI](https://github.com/YongmaoLuo/kimi-work-usage/actions/workflows/ci.yml/badge.svg)](https://github.com/YongmaoLuo/kimi-work-usage/actions/workflows/ci.yml)
+
 一个原生的 **Kimi Work 插件**，用来回答三个问题：
 
 - 我今天 / 最近到底消耗了多少 token？（把**对话调用**和常被漏掉的**上下文压缩**分开算）
@@ -93,6 +95,14 @@ kimi-work-usage/
 └── skills/kimi-work-usage/
     ├── SKILL.md                          # 技能说明与触发规则
     └── scripts/usage_stats.py            # 核心统计脚本（纯标准库）
+```
+
+## 开发与贡献
+
+所有代码改动请通过分支与 Pull Request 提交，不要直接推送到 `main`。PR 会自动运行 CI（插件结构自检与离线冒烟测试，测试不访问外网、不读取真实会话数据）。本地也可直接运行：
+
+```bash
+python3 tests/smoke_test.py
 ```
 
 ## License
