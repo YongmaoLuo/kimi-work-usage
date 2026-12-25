@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Kimi Work 本地 token 用量统计（纯本地只读、零第三方依赖、不联网）。
+
+数据口径说明：
+- 读取 Kimi Work 本地会话事件日志 wire.jsonl 中的 usage.record 记录。
+- usageScope == "turn"：对话循环中的模型调用。
+- usageScope == "session"：上下文压缩（compaction）产生的模型调用，单独列出后计入总计。
+- token 构成：inputOther（未命中缓存输入）+ output（输出）+ inputCacheRead（缓存读取）+ inputCacheCreation（缓存写入）。
+- 本脚本统计的是本地日志记录的模型处理 token 量，不等同于官方账单或订阅额度扣减。
+
+Usage:
+  python3 usage_stats.py [--days N] [--today] [--json] [--out report.html] [--home PATH]
+"""
+
+import argparse
+import datetime as dt
+import html
+import json
+import os
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+USAGE_MARK = b'"usage.record"'
+DEFAULT_KW_HOME = (
+    Path.home()
+    / "Library/Application Support/kimi-desktop/daimon-share/daimon/runtime/kimi-code/home"
+)
+
+
+def fetch_quota(home, timeout=10):
+    """查询 Kimi 官方剩余额度（读取本地 config.toml 的 api_key 调用官方接口，key 不外传也不输出）。"""
+    cfg_path = home / "config.toml"
+    if not cfg_path.is_file():
+        return {"ok": False, "error": f"未找到 {cfg_path}"}
+    try:
+        import tomllib
+        import urllib.request
+
+        with open(cfg_path, "rb") as f:
+            cfg = tomllib.load(f)
+        prov = (cfg.get("providers") or {}).get("daimon-kimi-code") or {}
+        key = prov.get("api_key")
+        base = (prov.get("base_url") or "https://agent-gw.kimi.com/coding/v1").rstrip("/")
+        if not key:
+            return {"ok": False, "error": "config.toml 中未配置 daimon-kimi-code.api_key"}
+        req = urllib.request.Request(f"{base}/usages", headers={"Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        q = data.get("totalQuota") or {}
+        limit = float(q.get("limit") or 0)
+        used = float(q.get("used") or 0)
+        remaining = float(q.get("remaining") or 0)
+        remaining_pct = round(remaining / limit * 100, 1) if limit else remaining
+        membership = ((data.get("user") or {}).get("membership") or {}).get("level") or ""
+        return {
+            "ok": True,
+            "limit": limit,
+            "used": used,
+            "remaining": remaining,
+            "remainingPct": remaining_pct,
+            "usedPct": round(used / limit * 100, 1) if limit else 0.0,
+            "resetTime": q.get("resetTime") or "",
+            "membership": membership,
+        }
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"额度查询失败：{type(e).__name__}"}
+
+
+def resolve_home(cli_home=None):
+    if cli_home:
+        return Path(cli_home).expanduser()
+    env = os.environ.get("KIMI_WORK_HOME") or os.environ.get("KIMI_CODE_HOME")
+    if env:
+        return Path(env).expanduser()
+    if DEFAULT_KW_HOME.is_dir():
+        return DEFAULT_KW_HOME
+    return Path.home() / ".kimi-code"
+
+
+def load_session_index(home):
+    """sessionId -> workDir"""
+    mapping = {}
+    p = home / "session_index.jsonl"
+    if not p.is_file():
+        return mapping
+    with open(p, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            sid, wd = rec.get("sessionId"), rec.get("workDir")
+            if sid and wd:
+                mapping[sid] = wd
+    return mapping
+
+
+def session_id_from_path(path):
+    parts = Path(path).parts
+    for i, p in enumerate(parts):
+        if p == "agents" and i >= 1:
+            return parts[i - 1]
+    for p in parts:
+        if p.startswith("session_"):
+            return p
+    return "(unknown)"
+
+
+def scan(home, start_ms):
+    sessions_root = home / "sessions"
+    session_index = load_session_index(home)
+    # 每条: (time_ms, scope, model, inp, out, cr, cc, sid)
+    rows = []
+    wire_count = 0
+    if sessions_root.is_dir():
+        for root, _dirs, names in os.walk(sessions_root):
+            if "wire.jsonl" not in names:
+                continue
+            wire_count += 1
+            path = os.path.join(root, "wire.jsonl")
+            sid = session_id_from_path(path)
+            try:
+                with open(path, "rb") as f:
+                    for line in f:
+                        if USAGE_MARK not in line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            continue
+                        if rec.get("type") != "usage.record":
+                            continue
+                        scope = rec.get("usageScope")
+                        if scope not in ("turn", "session"):
+                            continue
+                        t = rec.get("time")
+                        if not isinstance(t, (int, float)):
+                            continue
+                        t_ms = int(t if t >= 1e12 else t * 1000)
+                        if t_ms < start_ms:
+                            continue
+                        u = rec.get("usage") or {}
+                        model = rec.get("model") or "(unknown)"
+                        if model == "daimon-kimi-code":
+                            model = "未标明型号(daimon-kimi-code)"
+                        rows.append((
+                            t_ms, scope, model,
+                            int(u.get("inputOther") or 0),
+                            int(u.get("output") or 0),
+                            int(u.get("inputCacheRead") or 0),
+                            int(u.get("inputCacheCreation") or 0),
+                            sid,
+                        ))
+            except OSError:
+                continue
+    return rows, session_index, wire_count
+
+
+def empty_bucket():
+    return {"calls": 0, "input": 0, "output": 0, "cacheRead": 0, "cacheCreation": 0, "total": 0}
+
+
+def add_to_bucket(b, inp, out, cr, cc):
+    b["calls"] += 1
+    b["input"] += inp
+    b["output"] += out
+    b["cacheRead"] += cr
+    b["cacheCreation"] += cc
+    b["total"] += inp + out + cr + cc
+
+
+def cache_hit_rate(b):
+    denom = b["input"] + b["cacheRead"] + b["cacheCreation"]
+    return round(b["cacheRead"] / denom * 100, 1) if denom else 0.0
+
+
+def build_summary(rows, session_index, wire_count, days, home):
+    today = dt.datetime.now().date()
+    dates = [(today - dt.timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
+    date_set = set(dates)
+
+    turn_b, comp_b, total_b = empty_bucket(), empty_bucket(), empty_bucket()
+    by_model = defaultdict(empty_bucket)
+    by_project = defaultdict(empty_bucket)
+    by_day = {d: {"turn": empty_bucket(), "compaction": empty_bucket()} for d in dates}
+    active_sids = set()
+
+    for t_ms, scope, model, inp, out, cr, cc, sid in rows:
+        d = dt.datetime.fromtimestamp(t_ms / 1000).date().isoformat()
+        if d not in date_set:
+            continue
+        active_sids.add(sid)
+        target = turn_b if scope == "turn" else comp_b
+        add_to_bucket(target, inp, out, cr, cc)
+        add_to_bucket(total_b, inp, out, cr, cc)
+        add_to_bucket(by_model[model], inp, out, cr, cc)
+        wd = session_index.get(sid)
+        if wd:
+            proj_key = f"{os.path.basename(wd.rstrip('/')) or wd} ({wd})"
+        else:
+            proj_key = f"{sid}（未在 session_index 登记工作目录）"
+        add_to_bucket(by_project[proj_key], inp, out, cr, cc)
+        add_to_bucket(by_day[d]["turn" if scope == "turn" else "compaction"], inp, out, cr, cc)
+
+    top_models = sorted(
+        ({"model": k, **v, "cacheHitRate": cache_hit_rate(v)} for k, v in by_model.items()),
+        key=lambda x: x["total"], reverse=True,
+    )
+    top_projects = sorted(
+        ({"project": k, "total": v["total"], "calls": v["calls"]} for k, v in by_project.items()),
+        key=lambda x: x["total"], reverse=True,
+    )
+    daily = [
+        {
+            "date": d,
+            "turnTotal": by_day[d]["turn"]["total"],
+            "compactionTotal": by_day[d]["compaction"]["total"],
+            "total": by_day[d]["turn"]["total"] + by_day[d]["compaction"]["total"],
+            "calls": by_day[d]["turn"]["calls"] + by_day[d]["compaction"]["calls"],
+        }
+        for d in dates
+    ]
+    today_str = today.isoformat()
+    today_turn = by_day.get(today_str, {"turn": empty_bucket()})["turn"]
+    today_comp = by_day.get(today_str, {"compaction": empty_bucket()})["compaction"]
+
+    return {
+        "home": str(home),
+        "days": days,
+        "range": {"start": dates[0], "end": today_str},
+        "wireFilesScanned": wire_count,
+        "activeSessions": len(active_sids),
+        "today": {
+            "turn": {**today_turn, "cacheHitRate": cache_hit_rate(today_turn)},
+            "compaction": {**today_comp, "cacheHitRate": cache_hit_rate(today_comp)},
+            "totalTokens": today_turn["total"] + today_comp["total"],
+        },
+        "turn": {**turn_b, "cacheHitRate": cache_hit_rate(turn_b)},
+        "compaction": {**comp_b, "cacheHitRate": cache_hit_rate(comp_b)},
+        "total": {**total_b, "cacheHitRate": cache_hit_rate(total_b)},
+        "byModel": top_models,
+        "byProject": top_projects[:10],
+        "daily": daily,
+        "note": "数据来自本地 wire.jsonl 日志，统计模型处理的 token 量（含缓存读取），不等同于官方账单金额。",
+    }
+
+
+def fmt_int(n):
+    return f"{n:,}"
+
+
+def fmt_wan(n):
+    if n >= 1e8:
+        return f"{n / 1e8:.2f} 亿"
+    if n >= 1e4:
+        return f"{n / 1e4:.1f} 万"
+    return str(n)
+
+
+def render_text(s):
+    lines = []
+    r = s["range"]
+    lines.append(f"Kimi Work 用量统计（{r['start']} ~ {r['end']}，共 {s['days']} 个自然日）")
+    lines.append(f"数据目录：{s['home']}（扫描 {s['wireFilesScanned']} 个日志，活跃会话 {s['activeSessions']} 个）")
+    q = s.get("quota") or {}
+    if q.get("ok"):
+        lines.append(f"【剩余额度】{q['remainingPct']}%（剩余 {q['remaining']:g} / 上限 {q['limit']:g}，重置时间 {q['resetTime'][:10] or '未知'}）—— 官方额度口径，非 token 数")
+    elif q and not q.get("ok"):
+        lines.append(f"【剩余额度】{q.get('error')}")
+    lines.append("")
+    t = s["today"]
+    lines.append(f"【今天】合计 {fmt_wan(t['totalTokens'])} token（{fmt_int(t['totalTokens'])}）")
+    lines.append(f"  对话调用 {t['turn']['calls']} 次：{fmt_int(t['turn']['total'])} token，缓存命中率 {t['turn']['cacheHitRate']}%")
+    if t["compaction"]["calls"]:
+        lines.append(f"  上下文压缩 {t['compaction']['calls']} 次：{fmt_int(t['compaction']['total'])} token")
+    lines.append("")
+    lines.append("【区间汇总】")
+    for label, b in (("对话调用", s["turn"]), ("上下文压缩", s["compaction"]), ("总计", s["total"])):
+        lines.append(
+            f"  {label}：{b['calls']} 次，合计 {fmt_int(b['total'])} token"
+            f"（普通输入 {fmt_int(b['input'])} / 输出 {fmt_int(b['output'])}"
+            f" / 缓存读取 {fmt_int(b['cacheRead'])} / 缓存写入 {fmt_int(b['cacheCreation'])}），缓存命中率 {b['cacheHitRate']}%"
+        )
+    lines.append("")
+    lines.append("【按模型】")
+    for m in s["byModel"][:8]:
+        lines.append(f"  {m['model']}：{fmt_int(m['total'])} token（{m['calls']} 次，缓存命中率 {m['cacheHitRate']}%）")
+    lines.append("")
+    lines.append("【按项目 Top】")
+    for p in s["byProject"][:5]:
+        lines.append(f"  {p['project']}：{fmt_int(p['total'])} token")
+    return "\n".join(lines)
+
+
+def render_html(s):
+    """生成零外部依赖的离线 HTML 报告（内联 SVG 图表）。"""
+    daily = s["daily"]
+    W, H, pad_l, pad_b, pad_t = 960, 300, 64, 44, 24
+    plot_w, plot_h = W - pad_l - 24, H - pad_t - pad_b
+    max_v = max([d["total"] for d in daily] + [1])
+    n = len(daily)
+    slot = plot_w / max(n, 1)
+    bar_w = max(min(slot * 0.62, 36), 2)
+    parts = []
+    # 网格线
+    for i in range(5):
+        y = pad_t + plot_h - plot_h * i / 4
+        val = max_v * i / 4
+        parts.append(f'<line x1="{pad_l}" y1="{y:.1f}" x2="{W-24}" y2="{y:.1f}" stroke="#e5e7eb" stroke-width="1"/>')
+        parts.append(f'<text x="{pad_l-8}" y="{y+4:.1f}" text-anchor="end" font-size="11" fill="#6b7280">{fmt_wan(val)}</text>')
+    for i, d in enumerate(daily):
+        cx = pad_l + slot * (i + 0.5)
+        x = cx - bar_w / 2
+        th = plot_h * d["turnTotal"] / max_v
+        ch = plot_h * d["compactionTotal"] / max_v
+        y_turn = pad_t + plot_h - th
+        parts.append(
+            f'<rect x="{x:.1f}" y="{y_turn:.1f}" width="{bar_w:.1f}" height="{th:.1f}" fill="#6366f1" rx="2">'
+            f'<title>{d["date"]} 对话 {fmt_int(d["turnTotal"])}</title></rect>'
+        )
+        if ch > 0:
+            parts.append(
+                f'<rect x="{x:.1f}" y="{y_turn - ch:.1f}" width="{bar_w:.1f}" height="{ch:.1f}" fill="#f59e0b" rx="2">'
+                f'<title>{d["date"]} 压缩 {fmt_int(d["compactionTotal"])}</title></rect>'
+            )
+        if n <= 35 or i % 3 == 0 or i == n - 1:
+            parts.append(
+                f'<text x="{cx:.1f}" y="{H-14}" text-anchor="middle" font-size="10" fill="#6b7280">{d["date"][5:]}</text>'
+            )
+    chart_svg = f'<svg viewBox="0 0 {W} {H}" width="100%" height="{H}" role="img" aria-label="每日 token 用量柱状图">{"".join(parts)}</svg>'
+
+    model_rows = "".join(
+        f"<tr><td>{html.escape(m['model'])}</td><td>{m['calls']}</td>"
+        f"<td>{fmt_int(m['total'])}</td><td>{m['cacheHitRate']}%</td></tr>"
+        for m in s["byModel"]
+    )
+    proj_rows = "".join(
+        f"<tr><td>{html.escape(p['project'])}</td><td>{p['calls']}</td><td>{fmt_int(p['total'])}</td></tr>"
+        for p in s["byProject"]
+    )
+    day_rows = "".join(
+        f"<tr><td>{d['date']}</td><td>{fmt_int(d['turnTotal'])}</td><td>{fmt_int(d['compactionTotal'])}</td>"
+        f"<td>{fmt_int(d['total'])}</td><td>{d['calls']}</td></tr>"
+        for d in reversed(daily) if d["total"] > 0
+    )
+    q = s.get("quota") or {}
+    quota_card = (
+        f'<div class="card"><div class="k">剩余额度（官方口径）</div><div class="v">{q["remainingPct"]}%</div>'
+        f'<div class="d">已用 {q["used"]:g} / {q["limit"]:g} · 重置 {html.escape((q["resetTime"] or "")[:10])}</div></div>'
+        if q.get("ok") else
+        '<div class="card"><div class="k">剩余额度</div><div class="v">—</div><div class="d">额度接口不可用</div></div>'
+    )
+    t, comp, tot = s["turn"], s["compaction"], s["total"]
+    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kimi Work 用量 Dashboard</title>
+<style>
+body{{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:28px}}
+.wrap{{max-width:1040px;margin:0 auto}}
+h1{{margin:0 0 4px;font-size:24px}} .sub{{color:#64748b;font-size:13px;margin-bottom:20px}}
+.cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:20px}}
+.card{{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px}}
+.card .k{{font-size:13px;color:#64748b}} .card .v{{font-size:24px;font-weight:700;margin:6px 0}} .card .d{{font-size:12px;color:#64748b}}
+.panel{{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:18px;margin-bottom:20px}}
+.legend{{font-size:12px;color:#475569;margin-bottom:8px}} .dot{{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 6px 0 14px}}
+table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{text-align:left;padding:8px 10px;border-bottom:1px solid #f1f5f9}} th{{color:#475569;background:#f8fafc}}
+.note{{font-size:12px;color:#64748b;line-height:1.6}}
+</style></head><body><div class="wrap">
+<h1>Kimi Work 用量 Dashboard</h1>
+<div class="sub">统计区间：{s['range']['start']} ~ {s['range']['end']}（{s['days']} 个自然日） · 生成时间：{now_str} · 本地生成，图表零外部依赖</div>
+<div class="cards">
+  <div class="card"><div class="k">区间总 Token</div><div class="v">{fmt_wan(tot['total'])}</div><div class="d">{fmt_int(tot['total'])}</div></div>
+  <div class="card"><div class="k">对话调用 Token</div><div class="v">{fmt_wan(t['total'])}</div><div class="d">{t['calls']} 次调用 · 缓存命中率 {t['cacheHitRate']}%</div></div>
+  <div class="card"><div class="k">上下文压缩 Token</div><div class="v">{fmt_wan(comp['total'])}</div><div class="d">{comp['calls']} 次压缩（原看板常漏掉此项）</div></div>
+  <div class="card"><div class="k">今日消耗</div><div class="v">{fmt_wan(s['today']['totalTokens'])}</div><div class="d">活跃会话 {s['activeSessions']} 个</div></div>
+  {quota_card}
+</div>
+<div class="panel"><h3>每日 Token 消耗</h3><div class="legend">图例<span class="dot" style="background:#6366f1"></span>对话调用<span class="dot" style="background:#f59e0b"></span>上下文压缩</div>{chart_svg}</div>
+<div class="panel"><h3>按模型分布</h3><table><thead><tr><th>模型</th><th>调用次数</th><th>Token 总量</th><th>缓存命中率</th></tr></thead><tbody>{model_rows}</tbody></table></div>
+<div class="panel"><h3>按项目分布 Top 10</h3><table><thead><tr><th>项目 / 会话</th><th>调用次数</th><th>Token 总量</th></tr></thead><tbody>{proj_rows}</tbody></table></div>
+<div class="panel"><h3>按日明细（仅列有消耗日期）</h3><table><thead><tr><th>日期</th><th>对话 Token</th><th>压缩 Token</th><th>合计</th><th>调用次数</th></tr></thead><tbody>{day_rows}</tbody></table></div>
+<p class="note">口径说明：数据来自本地 {html.escape(s['home'])} 下 wire.jsonl 的 usage.record。Token 总量包含缓存读取（cacheRead），反映模型实际处理的 token 规模，不等同于官方账单金额或订阅额度百分比。本页面不加载任何外部脚本或样式。</p>
+</div></body></html>"""
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Kimi Work 本地 token 用量统计")
+    ap.add_argument("--days", type=int, default=30, help="统计最近 N 个自然日（含今天），默认 30")
+    ap.add_argument("--today", action="store_true", help="只看今天（等价 --days 1）")
+    ap.add_argument("--home", default=None, help="Kimi Work 运行时 home 目录（默认自动探测，也可用 KIMI_WORK_HOME）")
+    ap.add_argument("--json", action="store_true", help="输出紧凑 JSON，便于程序/模型读取")
+    ap.add_argument("--out", default=None, help="导出离线 HTML 图表报告到指定路径")
+    ap.add_argument("--offline", action="store_true", help="跳过官方剩余额度查询（完全不发起网络请求）")
+    args = ap.parse_args()
+
+    days = 1 if args.today else args.days
+    if days < 1 or days > 3650:
+        print("--days 需在 1~3650 之间", file=sys.stderr)
+        return 2
+    home = resolve_home(args.home)
+    if not (home / "sessions").is_dir():
+        msg = f"未找到 Kimi Work 会话目录：{home / 'sessions'}"
+        if args.json:
+            print(json.dumps({"error": msg}, ensure_ascii=False))
+        else:
+            print(msg, file=sys.stderr)
+        return 1
+
+    start_date = dt.datetime.now().date() - dt.timedelta(days=days - 1)
+    start_ms = int(dt.datetime.combine(start_date, dt.time.min).timestamp() * 1000)
+    rows, session_index, wire_count = scan(home, start_ms)
+    summary = build_summary(rows, session_index, wire_count, days, home)
+    summary["quota"] = {"ok": False, "error": "已指定 --offline，跳过查询"} if args.offline else fetch_quota(home)
+
+    if args.out:
+        out = Path(args.out).expanduser()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(render_html(summary), encoding="utf-8")
+        summary["reportPath"] = str(out.resolve())
+
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
+    else:
+        print(render_text(summary))
+        if args.out:
+            print(f"\nHTML 报告已生成：{summary['reportPath']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
