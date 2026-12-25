@@ -19,7 +19,8 @@ description: 查看和统计 Kimi Work 的 token 用量、模型消耗分布、�
 常用方式（`python3 "<skill_dir>/scripts/usage_stats.py" ...`）：
 - 今日用量：`--today`（输出可读中文摘要，默认附带剩余额度；用户只问额度时也可直接用 `--today`）
 - 最近 N 个自然日（含今天）：`--days N`（默认 30）
-- 给模型做表格/二次分析：`--days N --json`（紧凑 JSON，包含 `today`、`turn`、`compaction`、`total`、`byModel`、`byProject`、`daily`）
+- 当前计费周期至今（自动检测周期重置时间，返回精确起止时间 `start`/`until` 与周期 token、缓存命中率）：加 `--cycle`（结果含 `cycle` 字段；手动指定起点用 `--cycle-start <ISO时间>`；`--offline` 不写状态文件）
+- 给模型做表格/二次分析：`--days N --json`（紧凑 JSON，包含 `today`、`turn`、`compaction`、`total`、`byModel`、`byProject`、`daily`；加 `--cycle` 时另含 `cycle`）
 - 生成离线 HTML 图表报告：加 `--out <当前工作区绝对路径>/kimi-work-usage-report.html`（零外部 CDN 依赖，可直接在浏览器打开；生成后把文件链接发给用户）
 
 ## 汇报建议

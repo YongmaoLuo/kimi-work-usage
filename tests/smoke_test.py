@@ -118,7 +118,94 @@ def test_stats_script():
         check("https://cdn." not in html_text and "cdn.jsdelivr" not in html_text, "html must not reference external CDN")
 
 
+def test_cycle_stats_and_anchor():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("usage_stats", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    with tempfile.TemporaryDirectory(prefix="kwu-cycle-") as tmp:
+        tmp = Path(tmp)
+        state_file = tmp / "state" / "cycle_state.json"
+        now = dt.datetime.now().replace(microsecond=0)
+        t0 = int((now - dt.timedelta(minutes=30)).timestamp() * 1000)
+        step_ms = 10 * 60 * 1000
+
+        # 预置上一轮轮询状态：20 天前的旧锚点
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps({
+            "lastResetTime": "2026-12-26T00:00:00Z",
+            "lastRemainingPct": 99.0,
+            "lastCheckedMs": t0,
+            "anchorMs": t0 - 20 * 86400 * 1000,
+            "source": "tracked",
+        }), encoding="utf-8")
+
+        # 1) resetTime 跳变 -> 识别到 (t0, t0+step) 区间内重置，取中点
+        q_next = {"ok": True, "resetTime": "2027-01-26T00:00:00Z", "remainingPct": 100.0}
+        a1, src1 = mod.resolve_cycle_anchor(q_next, now_ms=t0 + step_ms, state_file=state_file)
+        check(a1 == (t0 + t0 + step_ms) // 2 and src1 == "auto-detected", f"reset auto-detect failed: {a1}, {src1}")
+
+        # 2) 下一轮未重置 -> 锚点保持不变，绝不漂移
+        q_stable = {"ok": True, "resetTime": "2027-01-26T00:00:00Z", "remainingPct": 98.0}
+        a2, src2 = mod.resolve_cycle_anchor(q_stable, now_ms=t0 + 2 * step_ms, state_file=state_file)
+        check(a2 == a1 and src2 == "tracked", f"anchor drifted without reset: {a2} != {a1}")
+
+        # 3) resetTime 未变但剩余额度百分比大幅回升 -> 也能捕获重置
+        state_file.write_text(json.dumps({
+            "lastResetTime": "2027-01-26T00:00:00Z",
+            "lastRemainingPct": 50.0,
+            "lastCheckedMs": t0,
+            "anchorMs": a1 - 10 * 86400 * 1000,
+        }), encoding="utf-8")
+        q_rebound = {"ok": True, "resetTime": "2027-01-26T00:00:00Z", "remainingPct": 96.0}
+        a3, src3 = mod.resolve_cycle_anchor(q_rebound, now_ms=t0 + step_ms, state_file=state_file)
+        check(a3 == (t0 + t0 + step_ms) // 2 and src3 == "auto-detected", f"quota rebound detect failed: {a3}")
+
+        # 4) CLI --cycle + --cycle-start + --offline：精确过滤锚点之前记录，且不创建状态文件
+        home = tmp / "home"
+        wire_dir = home / "sessions" / "wd_c" / "conv-c" / "agents" / "main"
+        wire_dir.mkdir(parents=True)
+        anchor_dt = now - dt.timedelta(hours=2)
+        anchor_ms = int(anchor_dt.timestamp() * 1000)
+        pre_ms = int((now - dt.timedelta(hours=3)).timestamp() * 1000)
+        recs = [
+            make_usage_record(pre_ms, "turn", "m", 99999, 0, 0, 0),
+            make_usage_record(anchor_ms + 60000, "turn", "m", 100, 50, 800, 0),
+            make_usage_record(anchor_ms + 120000, "session", "m", 200, 60, 900, 100),
+        ]
+        (wire_dir / "wire.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+        offline_state = tmp / "offline_state.json"
+        iso_anchor = anchor_dt.isoformat()
+        p = subprocess.run(
+            [sys.executable, str(SCRIPT), "--days", "7", "--cycle", "--cycle-start", iso_anchor,
+             "--state-file", str(offline_state), "--offline", "--json", "--home", str(home)],
+            capture_output=True, text=True, timeout=60,
+        )
+        check(p.returncode == 0, f"--cycle offline failed: {p.stderr}")
+        d = json.loads(p.stdout)
+        check(d["cycle"]["totalTokens"] == 2210, f"cycle total wrong: {d['cycle']}")
+        check(d["cycle"]["turnTokens"] == 950 and d["cycle"]["compactionTokens"] == 1260, "cycle turn/comp split wrong")
+        check(d["cycle"]["calls"] == 2 and abs(d["cycle"]["cacheHitRate"] - 81.0) < 0.15, f"cycle hit rate wrong: {d['cycle']}")
+        check(d["cycle"]["until"] > d["cycle"]["start"], "cycle until missing")
+        check(not offline_state.exists(), "--offline must never write cycle state file")
+
+        # 5) HTML 报告包含周期卡片且无外部 CDN
+        html_path = tmp / "cycle.html"
+        p2 = subprocess.run(
+            [sys.executable, str(SCRIPT), "--days", "7", "--cycle", "--cycle-start", iso_anchor,
+             "--state-file", str(offline_state), "--offline", "--out", str(html_path), "--home", str(home)],
+            capture_output=True, text=True, timeout=60,
+        )
+        check(p2.returncode == 0, f"--cycle html failed: {p2.stderr}")
+        h = html_path.read_text(encoding="utf-8")
+        check("当前周期至今 Token" in h and "当前周期缓存命中率" in h, "cycle cards missing in html")
+        check("cdn." not in h and "https://cdn" not in h, "html references external CDN")
+
+
 if __name__ == "__main__":
     test_plugin_structure()
     test_stats_script()
+    test_cycle_stats_and_anchor()
     print("ALL SMOKE TESTS PASSED")

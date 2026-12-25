@@ -14,11 +14,13 @@ Usage:
 """
 
 import argparse
+import calendar
 import datetime as dt
 import html
 import json
 import os
 import sys
+import time
 from collections import defaultdict
 from pathlib import Path
 
@@ -27,6 +29,9 @@ DEFAULT_KW_HOME = (
     Path.home()
     / "Library/Application Support/kimi-desktop/daimon-share/daimon/runtime/kimi-code/home"
 )
+DEFAULT_STATE_FILE = Path.home() / ".cache" / "kimi-work-usage" / "cycle_state.json"
+# 首次无轮询状态时的引导锚点（与看板小组件共享状态文件后，后续周期均自动检测更新）
+BOOTSTRAP_ANCHOR = "2026-12-25T17:25:00+08:00"
 
 
 def fetch_quota(home, timeout=10):
@@ -179,6 +184,135 @@ def cache_hit_rate(b):
     return round(b["cacheRead"] / denom * 100, 1) if denom else 0.0
 
 
+def _add_one_month(d):
+    m = d.month + 1 if d.month < 12 else 1
+    y = d.year if d.month < 12 else d.year + 1
+    day = min(d.day, calendar.monthrange(y, m)[1])
+    return d.replace(year=y, month=m, day=day)
+
+
+def _parse_iso_ms(raw):
+    try:
+        d = dt.datetime.fromisoformat(raw)
+        if d.tzinfo is None:
+            d = d.astimezone()
+        return int(d.timestamp() * 1000)
+    except (ValueError, OSError):
+        return None
+
+
+def _load_state(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(path, st):
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(path).with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def resolve_cycle_anchor(q, now_ms=None, state_file=DEFAULT_STATE_FILE, override=None, offline=False):
+    """确定当前周期起点（毫秒时间戳）与来源说明。
+
+    优先级：--cycle-start / 环境变量 KIMI_WORK_CYCLE_START > 状态文件自动检测 > 已有锚点 > 引导锚点。
+    - 非 offline 且允许写状态时，若检测到官方 resetTime 跳变或剩余额度百分比回升 >=5 个百分点，
+      将周期起点更新为「上次检查～本次检查」区间中点；其余轮次沿用既有锚点不漂移。
+    - offline 模式下绝不写状态文件。
+    """
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    state_file = Path(state_file)
+    raw_override = override or os.environ.get("KIMI_WORK_CYCLE_START")
+    if raw_override:
+        ms = _parse_iso_ms(raw_override)
+        if ms is not None and ms <= now_ms + 3600_000:
+            return ms, "manual-override"
+
+    st = _load_state(state_file)
+    prev_anchor = st.get("anchorMs")
+    prev_checked = st.get("lastCheckedMs")
+
+    if isinstance(prev_anchor, (int, float)) and isinstance(prev_checked, (int, float)):
+        prev_anchor = int(prev_anchor)
+        prev_checked = int(prev_checked)
+        cur_reset = (q or {}).get("resetTime") or "" if (q or {}).get("ok") else ""
+        prev_reset = st.get("lastResetTime") or ""
+        reset_changed = bool(cur_reset and prev_reset and cur_reset != prev_reset)
+        quota_rebounded = bool(
+            (q or {}).get("ok")
+            and isinstance(st.get("lastRemainingPct"), (int, float))
+            and q["remainingPct"] - st["lastRemainingPct"] >= 5.0
+        )
+        fresh_bracket = 0 <= (now_ms - prev_checked) <= 48 * 3600 * 1000
+        if (reset_changed or quota_rebounded) and fresh_bracket and prev_checked >= prev_anchor - 3600_000:
+            cand = (prev_checked + now_ms) // 2
+            if cand > prev_anchor:
+                anchor_ms, source = cand, "auto-detected"
+            else:
+                anchor_ms, source = prev_anchor, "tracked"
+        elif 0 <= (now_ms - prev_anchor) <= 40 * 86400 * 1000:
+            anchor_ms, source = prev_anchor, "tracked"
+        else:
+            anchor_ms, source = None, ""
+        if anchor_ms is not None:
+            if not offline:
+                _save_state(state_file, {
+                    "lastResetTime": cur_reset or prev_reset,
+                    "lastRemainingPct": (q or {}).get("remainingPct") if (q or {}).get("ok") else st.get("lastRemainingPct"),
+                    "lastCheckedMs": now_ms,
+                    "anchorMs": anchor_ms,
+                    "source": source,
+                })
+            return anchor_ms, source
+
+    b_ms = _parse_iso_ms(BOOTSTRAP_ANCHOR)
+    if b_ms is not None and 0 <= (now_ms - b_ms) <= 40 * 86400 * 1000:
+        anchor_ms = b_ms
+    else:
+        anchor_ms = int(dt.datetime.combine(dt.datetime.fromtimestamp(now_ms / 1000).date(), dt.time.min).timestamp() * 1000)
+    source = "bootstrap"
+    if not offline:
+        _save_state(state_file, {
+            "lastResetTime": ((q or {}).get("resetTime") or "") if (q or {}).get("ok") else "",
+            "lastRemainingPct": (q or {}).get("remainingPct") if (q or {}).get("ok") else None,
+            "lastCheckedMs": now_ms,
+            "anchorMs": anchor_ms,
+            "source": source,
+        })
+    return anchor_ms, source
+
+
+def build_cycle_summary(rows, cycle_start_ms, source):
+    turn_b, comp_b, total_b = empty_bucket(), empty_bucket(), empty_bucket()
+    for t_ms, scope, _model, inp, out, cr, cc, _sid in rows:
+        if t_ms < cycle_start_ms:
+            continue
+        add_to_bucket(total_b, inp, out, cr, cc)
+        add_to_bucket(turn_b if scope == "turn" else comp_b, inp, out, cr, cc)
+    a_local = dt.datetime.fromtimestamp(cycle_start_ms / 1000).astimezone()
+    until_local = _add_one_month(a_local)
+    return {
+        "start": a_local.strftime("%Y-%m-%d %H:%M"),
+        "until": until_local.strftime("%Y-%m-%d %H:%M"),
+        "startMs": cycle_start_ms,
+        "source": source,
+        "totalTokens": total_b["total"],
+        "turnTokens": turn_b["total"],
+        "compactionTokens": comp_b["total"],
+        "calls": total_b["calls"],
+        "cacheHitRate": cache_hit_rate(total_b),
+    }
+
+
 def build_summary(rows, session_index, wire_count, days, home):
     today = dt.datetime.now().date()
     dates = [(today - dt.timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
@@ -278,6 +412,12 @@ def render_text(s):
     lines.append(f"  对话调用 {t['turn']['calls']} 次：{fmt_int(t['turn']['total'])} token，缓存命中率 {t['turn']['cacheHitRate']}%")
     if t["compaction"]["calls"]:
         lines.append(f"  上下文压缩 {t['compaction']['calls']} 次：{fmt_int(t['compaction']['total'])} token")
+    c = s.get("cycle")
+    if c:
+        lines.append("")
+        lines.append(f"【当前周期至今】{c['start']} ～ {c['until']}（起点来源：{c['source']}）")
+        lines.append(f"  周期 Token 合计 {fmt_wan(c['totalTokens'])}（{fmt_int(c['totalTokens'])}），调用 {c['calls']} 次，缓存命中率 {c['cacheHitRate']}%")
+        lines.append(f"  其中对话 {fmt_int(c['turnTokens'])} · 上下文压缩 {fmt_int(c['compactionTokens'])}")
     lines.append("")
     lines.append("【区间汇总】")
     for label, b in (("对话调用", s["turn"]), ("上下文压缩", s["compaction"]), ("总计", s["total"])):
@@ -355,6 +495,15 @@ def render_html(s):
         if q.get("ok") else
         '<div class="card"><div class="k">剩余额度</div><div class="v">—</div><div class="d">额度接口不可用</div></div>'
     )
+    c = s.get("cycle")
+    cycle_cards = ""
+    if c:
+        cycle_cards = (
+            f'<div class="card"><div class="k">当前周期至今 Token</div><div class="v">{fmt_wan(c["totalTokens"])}</div>'
+            f'<div class="d">{html.escape(c["start"])} ～ {html.escape(c["until"])}</div></div>'
+            f'<div class="card"><div class="k">当前周期缓存命中率</div><div class="v">{c["cacheHitRate"]}%</div>'
+            f'<div class="d">周期内调用 {c["calls"]} 次 · 含对话与压缩</div></div>'
+        )
     t, comp, tot = s["turn"], s["compaction"], s["total"]
     now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return f"""<!DOCTYPE html>
@@ -379,6 +528,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{text-align:le
   <div class="card"><div class="k">对话调用 Token</div><div class="v">{fmt_wan(t['total'])}</div><div class="d">{t['calls']} 次调用 · 缓存命中率 {t['cacheHitRate']}%</div></div>
   <div class="card"><div class="k">上下文压缩 Token</div><div class="v">{fmt_wan(comp['total'])}</div><div class="d">{comp['calls']} 次压缩（原看板常漏掉此项）</div></div>
   <div class="card"><div class="k">今日消耗</div><div class="v">{fmt_wan(s['today']['totalTokens'])}</div><div class="d">活跃会话 {s['activeSessions']} 个</div></div>
+  {cycle_cards}
   {quota_card}
 </div>
 <div class="panel"><h3>每日 Token 消耗</h3><div class="legend">图例<span class="dot" style="background:#6366f1"></span>对话调用<span class="dot" style="background:#f59e0b"></span>上下文压缩</div>{chart_svg}</div>
@@ -396,7 +546,10 @@ def main():
     ap.add_argument("--home", default=None, help="Kimi Work 运行时 home 目录（默认自动探测，也可用 KIMI_WORK_HOME）")
     ap.add_argument("--json", action="store_true", help="输出紧凑 JSON，便于程序/模型读取")
     ap.add_argument("--out", default=None, help="导出离线 HTML 图表报告到指定路径")
-    ap.add_argument("--offline", action="store_true", help="跳过官方剩余额度查询（完全不发起网络请求）")
+    ap.add_argument("--offline", action="store_true", help="跳过官方剩余额度查询（完全不发起网络请求，也不写周期状态文件）")
+    ap.add_argument("--cycle", action="store_true", help="额外统计当前计费周期至今的 Token 消耗与缓存命中率（自动识别周期重置时间）")
+    ap.add_argument("--cycle-start", default=None, help="手动指定当前周期起点（ISO 时间，如 2026-12-25T17:25:00+08:00），优先级高于自动检测")
+    ap.add_argument("--state-file", default=str(DEFAULT_STATE_FILE), help="周期轮询状态文件路径（默认与看板共享 ~/.cache/kimi-work-usage/cycle_state.json）")
     args = ap.parse_args()
 
     days = 1 if args.today else args.days
@@ -414,9 +567,19 @@ def main():
 
     start_date = dt.datetime.now().date() - dt.timedelta(days=days - 1)
     start_ms = int(dt.datetime.combine(start_date, dt.time.min).timestamp() * 1000)
+    quota = {"ok": False, "error": "已指定 --offline，跳过查询"} if args.offline else fetch_quota(home)
+    cycle_start_ms = None
+    cycle_source = ""
+    if args.cycle:
+        cycle_start_ms, cycle_source = resolve_cycle_anchor(
+            quota, state_file=args.state_file, override=args.cycle_start, offline=args.offline
+        )
+        start_ms = min(start_ms, cycle_start_ms)
     rows, session_index, wire_count = scan(home, start_ms)
     summary = build_summary(rows, session_index, wire_count, days, home)
-    summary["quota"] = {"ok": False, "error": "已指定 --offline，跳过查询"} if args.offline else fetch_quota(home)
+    summary["quota"] = quota
+    if args.cycle:
+        summary["cycle"] = build_cycle_summary(rows, cycle_start_ms, cycle_source)
 
     if args.out:
         out = Path(args.out).expanduser()

@@ -76,7 +76,18 @@ python3 skills/kimi-work-usage/scripts/usage_stats.py --today
 python3 skills/kimi-work-usage/scripts/usage_stats.py --days 7 --json
 python3 skills/kimi-work-usage/scripts/usage_stats.py --days 30 --out report.html
 python3 skills/kimi-work-usage/scripts/usage_stats.py --today --offline   # 完全不发起网络请求
+python3 skills/kimi-work-usage/scripts/usage_stats.py --cycle              # 额外统计当前计费周期至今（含起止时间与周期缓存命中率）
 ```
+
+### 当前周期与自动重置检测
+
+官方 `/usages` 接口返回的 `totalQuota.resetTime` 只精确到日期零点，不能代表每次真实额度重置的时刻。使用 `--cycle` 时，脚本采用以下策略自动跟踪周期起点：
+
+- 优先使用 `--cycle-start`（或环境变量 `KIMI_WORK_CYCLE_START`）指定的精确起点（ISO 时间格式，如 `2026-12-25T17:25:00+08:00`）。
+- 否则读取并更新共享状态文件 `~/.cache/kimi-work-usage/cycle_state.json`（与本地用量看板小组件共用，保持两边口径一致）：
+  - 每次联网查询记录最新的 `resetTime`、剩余额度百分比与检查时间；一旦发现 `resetTime` 跳变或剩余额度百分比回升 ≥5 个百分点，就把周期起点自动更新为「上次检查～本次检查」的时间区间中点（按 10 分钟轮询误差约 ±5 分钟，平时不漂移）。
+  - 周期结束时间按起点加一个日历月推算，展示为 `起点 ～ 终点`（精确到分钟）。
+  - 加 `--offline` 时不发起任何网络请求，也绝不写入状态文件；只读取 `--cycle-start`、环境变量或已有状态文件。
 
 ## 口径说明（重要）
 
