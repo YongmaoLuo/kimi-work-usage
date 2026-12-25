@@ -22,6 +22,7 @@
 | 上下文压缩（compaction）消耗 | `usageScope == "session"` 记录 | 否 | 单独列出并计入总计 |
 | 缓存命中率 | 本地日志 `inputCacheRead / 输入总量` | 否 | 反映缓存复用情况 |
 | 按模型 / 按项目分布 | 本地日志 + `session_index.jsonl` | 否 | 子 agent 调用归并到主会话 |
+| API 折算参考费用（`costCny`） | 本地 token 明细 × 官方公开 API 单价 | 否 | 人民币元，纯本地按官方定价表计算，可用 `--price-table` 覆盖 |
 | 剩余额度百分比 | Kimi 官方接口 `agent-gw.kimi.com/coding/v1/usages` | **是**（仅官方域名） | 返回额度点数（如剩 98%），非 token 数；加 `--offline` 可关闭 |
 | 离线 HTML 图表报告 | 上述结果本地渲染 | 否 | 内联 SVG 柱状图，不引用任何外部脚本/样式 |
 
@@ -76,8 +77,47 @@ python3 skills/kimi-work-usage/scripts/usage_stats.py --today
 python3 skills/kimi-work-usage/scripts/usage_stats.py --days 7 --json
 python3 skills/kimi-work-usage/scripts/usage_stats.py --days 30 --out report.html
 python3 skills/kimi-work-usage/scripts/usage_stats.py --today --offline   # 完全不发起网络请求
-python3 skills/kimi-work-usage/scripts/usage_stats.py --cycle              # 额外统计当前计费周期至今（含起止时间与周期缓存命中率）
+python3 skills/kimi-work-usage/scripts/usage_stats.py --cycle              # 额外统计当前计费周期至今（含起止时间、周期缓存命中率与折算价值）
 ```
+
+### API 折算参考费用
+
+脚本会把每次调用的四类 token 分开乘上官方公开单价再相加：
+
+```
+费用(元) = (未命中输入 inputOther × 输入单价 + 输出 output × 输出单价
+          + 缓存命中 inputCacheRead × 缓存命中单价 + 缓存写入 inputCacheCreation × 缓存写入单价) / 1,000,000
+```
+
+内置官方人民币定价（元 / 百万 tokens，来源：[Kimi 开放平台模型推理价格说明](https://platform.kimi.com/docs/pricing/chat)，价格核对日期 2026-12-22，缓存写入默认按 5 分钟 TTL 档）：
+
+| 官方型号 | 输入（未命中） | 输出 | 缓存命中 | 缓存写入（5min） | 对应的 Kimi Work 内部代号 |
+| --- | --- | --- | --- | --- | --- |
+| `kimi-k3.2-flash` | ¥2.00 | ¥8.00 | ¥0.04 | ¥2.00 | `k3d2-flash`（注：官方标注暂未开放公开 API，此处采用官方已公布参考费率） |
+| `kimi-k3.1-pro` | ¥13.00 | ¥68.00 | ¥1.30 | ¥13.00 | `k3d1-agent`、`k3d1`（未知新代号也默认按此主力型号估算） |
+| `kimi-k3.1-pro-highspeed` | ¥26.00 | ¥136.00 | ¥1.30 | ¥26.00 | 可用 `--price-table` 的 `aliases` 指定 |
+| `kimi-k3` | ¥20.00 | ¥100.00 | ¥2.00 | ¥20.00 | `k3-agent`、`k3` 及 `k3` 开头未单独映射的代号 |
+| `kimi-k2.7-code` | ¥6.50 | ¥27.00 | ¥1.30 | ¥6.50 | `k2d8-preview`（近似参考） |
+| `kimi-k2.7-code-highspeed` | ¥13.00 | ¥54.00 | ¥2.60 | ¥13.00 | 可用 `aliases` 指定 |
+| `kimi-k2.6` | ¥6.50 | ¥27.00 | ¥1.10 | ¥6.50 | `k2d6-agent`、`k2d6-agent-swarm`、`k2p6-agent`、`daimon-kimi-code` 等 |
+
+> 注意：K2 系列官方定价表未单列缓存写入费率，因此 K2 系列的 `cacheCreation` 按常规输入单价计入估算。
+> Kimi Work 会员消耗的是订阅额度点数，**折算费用只是「同样用量若走 API 按量付费大约值多少钱」的参考值，不是实际账单**。
+
+如需调整价格或映射内部新代号，准备一个 JSON 文件（未列出的字段沿用内置默认值）：
+
+```json
+{
+  "models": {
+    "kimi-k3.2-flash": {"input": 2.0, "output": 8.0, "cacheRead": 0.04, "cacheCreation": 2.0}
+  },
+  "aliases": {
+    "my-internal-model-id": "kimi-k3.1-pro"
+  }
+}
+```
+
+运行时加 `--price-table /path/to/prices.json` 即可。
 
 ### 当前周期与自动重置检测
 
@@ -92,8 +132,9 @@ python3 skills/kimi-work-usage/scripts/usage_stats.py --cycle              # 额
 ## 口径说明（重要）
 
 1. **Token 数 ≠ 账单扣费**：Token 数据来自本地 `wire.jsonl` 记录的模型处理量，其中大头通常是缓存命中（`inputCacheRead`）。缓存读取的计费权重远低于新输入 token，因此“今日消耗 5500 万 token”不等于扣了 5500 万计费额度。
-2. **剩余额度是官方额度点数**：`totalQuota` 返回的是 Kimi 会员/订阅的额度窗口百分比（例如 100 点里剩 98 点），与 token 数不是线性换算关系。
-3. **数据隐私**：所有 token 统计均在本地完成，不会上传会话日志；查询剩余额度时仅在内存中读取本机 `config.toml` 里的 `api_key` 作为请求头调用 Kimi 官方接口，不会把 key 打印到终端、写进 HTML 或传给任何第三方。
+2. **折算费用是 API 参考价估算**：`costCny` 按上述公开单价计算，不代表会员实际扣费；价格可能随官方调整变化，可用 `--price-table` 自行更新。
+3. **剩余额度是官方额度点数**：`totalQuota` 返回的是 Kimi 会员/订阅的额度窗口百分比（例如 100 点里剩 98 点），与 token 数不是线性换算关系。
+4. **数据隐私**：所有 token 统计均在本地完成，不会上传会话日志；查询剩余额度时仅在内存中读取本机 `config.toml` 里的 `api_key` 作为请求头调用 Kimi 官方接口，不会把 key 打印到终端、写进 HTML 或传给任何第三方。
 
 ## 目录结构
 

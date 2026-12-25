@@ -204,8 +204,81 @@ def test_cycle_stats_and_anchor():
         check("cdn." not in h and "https://cdn" not in h, "html references external CDN")
 
 
+def test_cost_estimation():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("usage_stats", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    prices, aliases = mod.build_price_config()
+    # 各计费维度单价精确核对（元 / 百万 tokens）
+    # k3d2-flash -> kimi-k3.2-flash: 输入 2 + 输出 8 + 缓存命中 0.04 + 缓存写入 2 = 12.04
+    c_flash, k_flash = mod.calc_cost_cny("k3d2-flash", 1_000_000, 1_000_000, 1_000_000, 1_000_000, prices, aliases)
+    check(k_flash == "kimi-k3.2-flash" and abs(c_flash - 12.04) < 1e-6, f"k3.2 flash cost wrong: {k_flash} {c_flash}")
+    # k3d1-agent -> kimi-k3.1-pro: 13 + 68 + 1.3 + 13 = 95.3
+    c_pro, k_pro = mod.calc_cost_cny("k3d1-agent", 1_000_000, 1_000_000, 1_000_000, 1_000_000, prices, aliases)
+    check(k_pro == "kimi-k3.1-pro" and abs(c_pro - 95.3) < 1e-6, f"k3.1 pro cost wrong: {k_pro} {c_pro}")
+    # k2d6-agent-swarm -> kimi-k2.6: 6.5 + 27 + 1.1 + 6.5 = 41.1
+    c_k26, k_k26 = mod.calc_cost_cny("k2d6-agent-swarm", 1_000_000, 1_000_000, 1_000_000, 1_000_000, prices, aliases)
+    check(k_k26 == "kimi-k2.6" and abs(c_k26 - 41.1) < 1e-6, f"k2.6 cost wrong: {k_k26} {c_k26}")
+    # daimon-kimi-code -> kimi-k2.6；未知模型兜底 kimi-k3.1-pro
+    _, k_dk = mod.calc_cost_cny("daimon-kimi-code", 1, 1, 1, 1, prices, aliases)
+    check(k_dk == "kimi-k2.6", f"daimon-kimi-code mapping wrong: {k_dk}")
+    _, k_unk = mod.calc_cost_cny("some-future-model", 1, 1, 1, 1, prices, aliases)
+    check(k_unk == "kimi-k3.1-pro", f"fallback mapping wrong: {k_unk}")
+
+    with tempfile.TemporaryDirectory(prefix="kwu-price-") as tmp:
+        tmp = Path(tmp)
+        home = tmp / "home"
+        wire_dir = home / "sessions" / "wd_p" / "conv-p" / "agents" / "main"
+        wire_dir.mkdir(parents=True)
+        now = dt.datetime.now().replace(microsecond=0)
+        ts = int(now.timestamp() * 1000)
+        anchor = (now - dt.timedelta(minutes=10)).isoformat()
+        # 1M 输入(¥2) + 0.1M 输出(¥0.8) + 0.5M 缓存命中(¥0.02) = ¥2.82
+        rec = make_usage_record(ts, "turn", "k3d2-flash", 1_000_000, 100_000, 500_000, 0)
+        (wire_dir / "wire.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
+
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--today", "--cycle", "--cycle-start", anchor,
+             "--state-file", str(tmp / "st.json"), "--offline", "--json", "--home", str(home)],
+            capture_output=True, text=True, timeout=60,
+        )
+        check(proc.returncode == 0, f"cost cli failed: {proc.stderr}")
+        d = json.loads(proc.stdout)
+        check(abs(d["today"]["costCny"] - 2.82) < 1e-4, f"today costCny wrong: {d['today']}")
+        check(abs(d["total"]["costCny"] - 2.82) < 1e-4, f"total costCny wrong: {d['total']}")
+        check(abs(d["daily"][-1]["costCny"] - 2.82) < 1e-4, f"daily costCny wrong: {d['daily'][-1]}")
+        check(abs(d["cycle"]["costCny"] - 2.82) < 1e-4, f"cycle costCny wrong: {d['cycle']}")
+        check(abs(d["byModel"][0]["costCny"] - 2.82) < 1e-4, f"byModel costCny wrong: {d['byModel'][0]}")
+        check(d["pricing"]["source"].startswith("https://platform.kimi.com/"), "pricing source missing")
+
+        # 自定义价格表覆盖输入单价为 10 元/百万 -> 10 + 0.8 + 0.02 = 10.82
+        pt_file = tmp / "prices.json"
+        pt_file.write_text(json.dumps({"models": {"kimi-k3.2-flash": {"input": 10.0}}}), encoding="utf-8")
+        p2 = subprocess.run(
+            [sys.executable, str(SCRIPT), "--today", "--offline", "--json",
+             "--price-table", str(pt_file), "--home", str(home)],
+            capture_output=True, text=True, timeout=60,
+        )
+        check(p2.returncode == 0, f"--price-table failed: {p2.stderr}")
+        d2 = json.loads(p2.stdout)
+        check(abs(d2["today"]["costCny"] - 10.82) < 1e-4, f"custom price override failed: {d2['today']['costCny']}")
+
+        # 非离线文本输出与 HTML 报告包含折算费用
+        p3 = subprocess.run(
+            [sys.executable, str(SCRIPT), "--today", "--offline", "--out", str(tmp / "r.html"), "--home", str(home)],
+            capture_output=True, text=True, timeout=60,
+        )
+        check(p3.returncode == 0, f"text/html cost failed: {p3.stderr}")
+        check("API 折算参考" in p3.stdout, "text report missing cost line")
+        check("区间折算价值" in (tmp / "r.html").read_text(encoding="utf-8"), "html missing cost card")
+
+
 if __name__ == "__main__":
     test_plugin_structure()
     test_stats_script()
     test_cycle_stats_and_anchor()
+    test_cost_estimation()
     print("ALL SMOKE TESTS PASSED")

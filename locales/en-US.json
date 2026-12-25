@@ -1,7 +1,7 @@
 {
   "displayName": "Kimi Work Usage Stats",
   "shortDescription": "Local, read-only token usage stats for Kimi Work",
-  "longDescription": "Reads local Kimi Work session logs (wire.jsonl) offline to report token usage: separates chat turns from context compaction, breaks down usage by model and project, computes cache hit rates, and exports a self-contained HTML chart report. Also queries the official Kimi usage endpoint for remaining quota percentage. Token logs never leave your machine.",
+  "longDescription": "Reads local Kimi Work session logs (wire.jsonl) offline to report token usage: separates chat turns from context compaction, breaks down usage by model and project, computes cache hit rates, and estimates reference value in CNY at official Kimi API list prices (not actual subscription charges). Also queries remaining quota percentage and exports a self-contained HTML report. Token logs never leave your machine.",
   "developerName": "YongmaoLuo",
   "tryPrompts": [
     "How many tokens did I use in Kimi Work today?",
